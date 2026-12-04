@@ -2,8 +2,8 @@
 
 hello-bitcoin/backend/services/judging.py builds:
     full_source = user_source + "\\n\\n" + separator + "\\n" + wrapper
-and hello-bitcoin/backend/judge/runner.py sends this request JSON to
-/judge/run.py inside the runner container.
+and hello-bitcoin/backend/judge/runner.py sends this request JSON, as one line on
+stdin, to /judge/run.py inside the runner container.
 """
 
 from __future__ import annotations

@@ -1,9 +1,9 @@
 """Run code in hello-bitcoin's own runner image, exactly the way the judge does.
 
 Containers are started with the same restrictions as hello-bitcoin/backend/judge/pool.py
-(no network, read-only root, 64 MB exec tmpfs on /tmp, 0.5 CPU, 64 PIDs) and requests
-go through the image's /judge/run.py, so verdicts, timing and memory accounting match
-what users will see. Uses the docker CLI (no docker SDK dependency).
+(no network, read-only root, 64 MB exec tmpfs on /tmp, 0.5 CPU, 64 PIDs, an init process)
+and requests go to the image's /judge/run.py on stdin, so verdicts, timing and memory
+accounting match what users will see. Uses the docker CLI (no docker SDK dependency).
 """
 
 from __future__ import annotations
@@ -95,6 +95,9 @@ class DockerSandbox:
             "--pids-limit", str(self.cfg.pids_limit),
             "--read-only",
             "--tmpfs", "/tmp:size=64m,exec,mode=1777",
+            # Like pool.py's init=True: reaps the processes run.py kills after each run,
+            # so they don't pile up as zombies against the PID limit.
+            "--init",
             "--label", LABEL,
             "--name", f"aqg-runner-{uuid.uuid4().hex[:10]}",
             self.cfg.image, "sleep", "infinity",
@@ -129,15 +132,16 @@ class DockerSandbox:
         return new
 
     def run(self, req: JudgeRequest) -> JudgeResult:
-        payload = req.model_dump_json().encode("utf-8")
-        req_file = f"/tmp/{uuid.uuid4().hex}.json"
+        # run.py reads the request as one line of JSON on stdin (model_dump_json never
+        # emits a newline). It is never written to /tmp, where the program under test
+        # could read the expected output and checker of this or an earlier run.
+        payload = req.model_dump_json().encode("utf-8") + b"\n"
         cid = self._pool.get()
         try:
             for attempt in (1, 2):
                 try:
                     out = subprocess.run(
-                        ["docker", "exec", "-i", cid, "sh", "-c",
-                         f"cat > {req_file} && python3 /judge/run.py {req_file}"],
+                        ["docker", "exec", "-i", cid, "python3", "/judge/run.py"],
                         input=payload, capture_output=True, timeout=self.cfg.exec_deadline_s,
                     )
                 except subprocess.TimeoutExpired:
