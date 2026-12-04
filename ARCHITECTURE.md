@@ -513,26 +513,27 @@ All files are written atomically: a temp file in the same directory, then `fsync
 
 ```
 docker run -d --rm --network none --memory 1024m --cpus 0.5 --pids-limit 64 --read-only \
-  --tmpfs /tmp:size=64m,exec,mode=1777 --label aqg.sandbox=1 --name aqg-runner-<hex> \
+  --tmpfs /tmp:size=64m,exec,mode=1777 --init --label aqg.sandbox=1 --name aqg-runner-<hex> \
   hello-bitcoin-runner sleep infinity
 ```
 
-These are the same restrictions as `../hello-bitcoin/backend/judge/pool.py::_create_container`: network disabled, 0.5 CPU, pids 64, read-only root and a 64 MB exec tmpfs. The container memory comes from `sandbox.container_memory_mb`; hello-bitcoin uses its own `SANDBOX_MEMORY_MB`.
+These are the same restrictions as `../hello-bitcoin/backend/judge/pool.py::_create_container`: network disabled, 0.5 CPU, pids 64, read-only root, a 64 MB exec tmpfs and an init process (`init=True` there) that reaps the processes `run.py` kills after each run. The container memory comes from `sandbox.container_memory_mb`; hello-bitcoin uses its own `SANDBOX_MEMORY_MB`.
 
 **Execution** (`DockerSandbox.run`):
 1. A container is taken from a queue.
-2. Command: `docker exec -i <cid> sh -c 'cat > /tmp/<uuid>.json && python3 /judge/run.py /tmp/<uuid>.json'`, with the `JudgeRequest` JSON on stdin. hello-bitcoin's `runner.py` instead base64-echoes the request into the file; the protocol is otherwise identical.
-3. `run.py` deletes the request file, writes `solution.{py,js,rs}` and checks it:
+2. Command: `docker exec -i <cid> python3 /judge/run.py`, with the `JudgeRequest` JSON as a single line on stdin, the same way hello-bitcoin's `runner.py` sends it. The request is never written to a file, so the program under test can't read the expected output or checker.
+3. `run.py` (running as root) writes `solution.{py,js,rs}` and checks it:
    - Python: `py_compile`
    - JavaScript: `node --check`
    - Rust: `rustc --edition 2021`, 30 s limit, no memory limit on the compiler
    Any failure here is `CE`.
-4. It then runs the program:
+4. It then runs the program as the unprivileged `sandbox` user (uid 10001):
    - For Python and Rust, `RLIMIT_AS = memory_limit` is applied to the solution process only.
    - For JavaScript, it uses `--max-old-space-size`.
    - Each run is in a new process group, which is killed on timeout (`TLE`).
 5. Non-zero exit is `RE`. Otherwise the default checker compares the stripped lines of stdout with the expected output: `AC` or `WA`.
-6. `run.py` prints the `JudgeResult` JSON (`verdict`, `stdout` ≤256 KiB, `stderr`, `time_ms`, `exit_code`, `memory_kb`, `checker_msg`).
+6. After the run it kills any process still owned by the sandbox user and deletes that user's files in `/tmp` and `/dev/shm`, so nothing carries over to the next request in the same container.
+7. `run.py` prints the `JudgeResult` JSON (`verdict`, `stdout` ≤256 KiB, `stderr`, `time_ms`, `exit_code`, `memory_kb`, `checker_msg`, and `sandbox_clean`, which `aqg` ignores).
 
 If the container has died, it is replaced and the request retried once. If `exec_deadline_s` (120) is exceeded, the result is `TLE`. Unparseable output is `RE`.
 
